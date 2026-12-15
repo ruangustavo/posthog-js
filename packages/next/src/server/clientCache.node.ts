@@ -1,6 +1,6 @@
 import { PostHog } from 'posthog-node'
 import type { PostHogOptions } from 'posthog-node'
-import { getOrCreatePostHogClient } from './clientCache.js'
+import { getOrCreatePostHogClient, shutdownCachedPostHogClients } from './clientCache.js'
 import type { ClientCacheOptions } from './clientCache.js'
 
 const NODE_INITIALIZER_HINT =
@@ -24,4 +24,8 @@ export async function getOrCreateNodeClient(
         initializerHint: NODE_INITIALIZER_HINT,
         ignoredMismatchKeys: cacheOptions?.ignoredMismatchKeys,
     })
+}
+
+export async function shutdownNodeClients(shutdownTimeoutMs?: number): Promise<void> {
+    await shutdownCachedPostHogClients(cache, shutdownTimeoutMs)
 }

@@ -33,6 +33,7 @@ type CacheMeta = {
     warnedSignatures: Map<string, Set<string>>
     privacyProfiles: Map<string, PrivacyProfile>
     baselineKeys: Map<string, string>
+    inFlightShutdowns?: Set<Promise<void>>
 }
 
 export type ClientCacheOptions = {
@@ -62,6 +63,7 @@ function getCacheMeta(cache: object): CacheMeta {
             warnedSignatures: new Map<string, Set<string>>(),
             privacyProfiles: new Map<string, PrivacyProfile>(),
             baselineKeys: new Map<string, string>(),
+            inFlightShutdowns: new Set<Promise<void>>(),
         }
         cacheMetaMap.set(cache, meta)
     }
@@ -402,5 +404,72 @@ export async function getOrCreatePostHogClient<TClient, TOptions extends Cacheab
             }
         }
         throw error
+    }
+}
+
+type ShutdownablePostHogClient = {
+    shutdown?: (shutdownTimeoutMs?: number) => Promise<void>
+}
+
+/**
+ * Shuts down and evicts all cached PostHog clients (including any in-flight
+ * cold-start initializations), clearing cache metadata so subsequent calls
+ * start cleanly. Safe to call repeatedly or concurrently; teardown errors are
+ * logged rather than thrown.
+ */
+export async function shutdownCachedPostHogClients<TClient extends ShutdownablePostHogClient>(
+    cache: Map<string, Promise<TClient> | TClient>,
+    shutdownTimeoutMs?: number
+): Promise<void> {
+    const meta = getCacheMeta(cache)
+    const inFlightShutdowns = (meta.inFlightShutdowns ??= new Set<Promise<void>>())
+    const priorShutdowns = Array.from(inFlightShutdowns)
+    const entries = Array.from(cache.entries())
+
+    for (const [key, entry] of entries) {
+        if (cache.get(key) === entry) {
+            cache.delete(key)
+            meta.initialOptions.delete(key)
+            meta.privacyProfiles.delete(key)
+            meta.warnedSignatures.delete(key)
+            const { baseKey } = parseCacheKey(key)
+            if (meta.baselineKeys.get(baseKey) === key) {
+                meta.baselineKeys.delete(baseKey)
+            }
+        }
+    }
+
+    if (entries.length > 0) {
+        const currentShutdown = Promise.allSettled(
+            entries.map(async ([, entry]) => {
+                let client: TClient
+                try {
+                    client = await entry
+                } catch {
+                    // Initialization failed and was already surfaced to the caller that started it.
+                    return
+                }
+
+                if (isFunction(client?.shutdown)) {
+                    try {
+                        await client.shutdown(shutdownTimeoutMs)
+                    } catch (error) {
+                        // oxlint-disable-next-line no-console
+                        console.warn('[PostHog Next.js] Failed to shut down PostHog client:', error)
+                    }
+                }
+            })
+        ).then(() => undefined)
+
+        inFlightShutdowns.add(currentShutdown)
+        const trackedShutdown = currentShutdown.finally(() => {
+            inFlightShutdowns.delete(currentShutdown)
+        })
+        await Promise.all([...priorShutdowns, trackedShutdown])
+        return
+    }
+
+    if (priorShutdowns.length > 0) {
+        await Promise.all(priorShutdowns)
     }
 }

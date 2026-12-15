@@ -23,8 +23,9 @@ export type { NextRegister, RegisterOptions } from './register.types.js'
  *
  * Pass shared `posthog-node` options (`secretKey`, `beforeSend`, `fetch`,
  * `privacyMode`, `flushAt`, etc.) in `serverOptions` and omit them from downstream
- * Node initializers (`createPostHog`, `PostHogProvider`, `createOnRequestError`,
- * `createPostHogSpanContext`) so they share one client and inherit those settings.
+ * Node initializers (`createPostHog`, `getServerPostHog`, `PostHogProvider`,
+ * `createOnRequestError`, `createPostHogSpanContext`) so they share one client and
+ * inherit those settings.
  * Downstream callers that specify stricter privacy options (`beforeSend`,
  * `privacyMode`, `disabled`, or `defaultOptIn: false`) not present on the
  * startup client fail closed into a separate client so those protections are
@@ -42,8 +43,8 @@ export type { NextRegister, RegisterOptions } from './register.types.js'
  *
  * Safe no-op in the Edge runtime, where Node.js process exception listeners are
  * not available. Because `registerPostHog` / `register` / `createRegister` is a no-op
- * in Edge, Edge `createOnRequestError` and `withPostHogProxy` handlers still need
- * their own `serverOptions`.
+ * in Edge, Edge `getServerPostHog`, `createOnRequestError`, and `withPostHogProxy`
+ * handlers still need their own `serverOptions`.
  *
  * @example
  * ```ts
