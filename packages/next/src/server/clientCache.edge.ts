@@ -1,6 +1,6 @@
 import { PostHog } from 'posthog-node'
 import type { PostHogOptions } from 'posthog-node'
-import { getOrCreatePostHogClient, shutdownCachedPostHogClients } from './clientCache.js'
+import { getOrCreatePostHogClient, resetCachedPostHogClients, shutdownCachedPostHogClients } from './clientCache.js'
 
 const EDGE_INITIALIZER_HINT =
     'Pass consistent serverOptions to getServerPostHog, createOnRequestError, and withPostHogProxy in the Edge runtime (createRegister is a no-op in Edge).'
@@ -19,4 +19,8 @@ export async function getOrCreateEdgeClient(projectToken: string, options?: Part
 
 export async function shutdownEdgeClients(shutdownTimeoutMs?: number): Promise<void> {
     await shutdownCachedPostHogClients(cache, shutdownTimeoutMs)
+}
+
+export async function resetEdgeClientCache(shutdownTimeoutMs?: number): Promise<void> {
+    await resetCachedPostHogClients(cache, shutdownTimeoutMs)
 }

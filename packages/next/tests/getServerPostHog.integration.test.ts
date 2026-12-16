@@ -3,6 +3,7 @@ vi.mock('server-only', () => ({}))
 
 import { gunzipSync } from 'node:zlib'
 import { getServerPostHog, shutdownPostHog } from '../src/server-entry'
+import { resetNodeClientCache } from '../src/server/clientCache.node'
 import { registerPostHog } from '../src/server/register'
 
 interface CapturedRequest {
@@ -37,7 +38,7 @@ describe('@posthog/next/server integration with real posthog-node', () => {
     const originalEnv = process.env
 
     beforeEach(async () => {
-        await shutdownPostHog()
+        await resetNodeClientCache()
         process.env = { ...originalEnv }
         process.env.NEXT_RUNTIME = 'nodejs'
         process.env.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN = 'phc_integration_token'
@@ -45,7 +46,7 @@ describe('@posthog/next/server integration with real posthog-node', () => {
     })
 
     afterEach(async () => {
-        await shutdownPostHog()
+        await resetNodeClientCache()
     })
 
     afterAll(() => {

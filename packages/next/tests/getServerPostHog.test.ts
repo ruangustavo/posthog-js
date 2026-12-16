@@ -74,13 +74,15 @@ import {
 } from '../src/server-entry.browser'
 import { registerPostHog } from '../src/server/register'
 import { getOrCreatePostHogClient, shutdownCachedPostHogClients } from '../src/server/clientCache'
+import { resetNodeClientCache } from '../src/server/clientCache.node'
+import { resetEdgeClientCache } from '../src/server/clientCache.edge'
 
 describe('@posthog/next/server (Node entry)', () => {
     const originalEnv = process.env
 
     beforeEach(async () => {
-        await shutdownPostHog()
-        await shutdownEdgePostHog()
+        await resetNodeClientCache()
+        await resetEdgeClientCache()
         vi.clearAllMocks()
         createdClients.length = 0
         process.env = { ...originalEnv }
@@ -91,8 +93,8 @@ describe('@posthog/next/server (Node entry)', () => {
     })
 
     afterEach(async () => {
-        await shutdownPostHog()
-        await shutdownEdgePostHog()
+        await resetNodeClientCache()
+        await resetEdgeClientCache()
     })
 
     afterAll(() => {
@@ -410,13 +412,71 @@ describe('@posthog/next/server (Node entry)', () => {
             warnSpy.mockRestore()
         }
     })
+
+    it('retains startup privacy baselines for bare callers running during or after shutdownPostHog()', async () => {
+        const redactor = vi.fn((event) => event)
+        const customFetch = vi.fn()
+        let resolveShutdown!: () => void
+        const shutdownPromise = new Promise<void>((resolve) => {
+            resolveShutdown = resolve
+        })
+
+        await registerPostHog({
+            serverOptions: {
+                beforeSend: redactor,
+                privacyMode: true,
+                disabled: true,
+                defaultOptIn: false,
+                enableLocalEvaluation: false,
+                fetch: customFetch as never,
+            },
+        })
+        createdClients[0].shutdown.mockImplementationOnce(() => shutdownPromise)
+
+        // Start shutdown (evicts synchronously while awaiting client.shutdown()).
+        const pendingShutdown = shutdownPostHog()
+
+        // Bare caller arriving DURING shutdown must still inherit startup protections.
+        await getServerPostHog()
+        expect(mockPostHogConstructor).toHaveBeenCalledTimes(2)
+        expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+            'phc_env_token',
+            expect.objectContaining({
+                beforeSend: [redactor],
+                privacyMode: true,
+                disabled: true,
+                defaultOptIn: false,
+                enableLocalEvaluation: false,
+                fetch: customFetch,
+            })
+        )
+
+        resolveShutdown()
+        await pendingShutdown
+
+        // Shut down again and verify a bare caller AFTER shutdown also inherits startup protections.
+        await shutdownPostHog()
+        await getServerPostHog()
+        expect(mockPostHogConstructor).toHaveBeenCalledTimes(3)
+        expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+            'phc_env_token',
+            expect.objectContaining({
+                beforeSend: [redactor],
+                privacyMode: true,
+                disabled: true,
+                defaultOptIn: false,
+                enableLocalEvaluation: false,
+                fetch: customFetch,
+            })
+        )
+    })
 })
 
 describe('@posthog/next/server (Edge entry)', () => {
     const originalEnv = process.env
 
     beforeEach(async () => {
-        await shutdownEdgePostHog()
+        await resetEdgeClientCache()
         vi.clearAllMocks()
         createdClients.length = 0
         process.env = { ...originalEnv }
@@ -425,7 +485,7 @@ describe('@posthog/next/server (Edge entry)', () => {
     })
 
     afterEach(async () => {
-        await shutdownEdgePostHog()
+        await resetEdgeClientCache()
     })
 
     afterAll(() => {

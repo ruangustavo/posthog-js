@@ -33,6 +33,7 @@ type CacheMeta = {
     warnedSignatures: Map<string, Set<string>>
     privacyProfiles: Map<string, PrivacyProfile>
     baselineKeys: Map<string, string>
+    retainedBaselines?: Map<string, PrivacyProfile>
     inFlightShutdowns?: Set<Promise<void>>
 }
 
@@ -63,6 +64,7 @@ function getCacheMeta(cache: object): CacheMeta {
             warnedSignatures: new Map<string, Set<string>>(),
             privacyProfiles: new Map<string, PrivacyProfile>(),
             baselineKeys: new Map<string, string>(),
+            retainedBaselines: new Map<string, PrivacyProfile>(),
             inFlightShutdowns: new Set<Promise<void>>(),
         }
         cacheMetaMap.set(cache, meta)
@@ -130,6 +132,27 @@ function toPrivacyProfile(options?: CacheablePostHogOptions): PrivacyProfile {
     }
 }
 
+function mergePrivacyProfiles(
+    base: PrivacyProfile | undefined,
+    next: PrivacyProfile | undefined
+): PrivacyProfile | undefined {
+    if (!base) {
+        return next
+    }
+    if (!next) {
+        return base
+    }
+    const mergedBeforeSend = [...base.beforeSend, ...next.beforeSend.filter((hook) => !base.beforeSend.includes(hook))]
+    return {
+        beforeSend: mergedBeforeSend,
+        privacyMode: base.privacyMode || next.privacyMode,
+        disabled: base.disabled || next.disabled,
+        defaultOptOut: base.defaultOptOut || next.defaultOptOut,
+        disableLocalEvaluation: base.disableLocalEvaluation || next.disableLocalEvaluation,
+        fetch: base.fetch ?? next.fetch,
+    }
+}
+
 /**
  * Builds options for a client created for a privacy profile that is not cached yet, carrying
  * over the protections of the first client created for the same project token and host
@@ -142,7 +165,8 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     options?: Partial<TOptions>
 ): Partial<TOptions> | undefined {
     const baselineKey = meta.baselineKeys.get(baseKey)
-    const baseline = baselineKey && cache.has(baselineKey) ? meta.privacyProfiles.get(baselineKey) : undefined
+    const activeBaseline = baselineKey && cache.has(baselineKey) ? meta.privacyProfiles.get(baselineKey) : undefined
+    const baseline = mergePrivacyProfiles(meta.retainedBaselines?.get(baseKey), activeBaseline)
     if (!baseline) {
         return options
     }
@@ -413,9 +437,10 @@ type ShutdownablePostHogClient = {
 
 /**
  * Shuts down and evicts all cached PostHog clients (including any in-flight
- * cold-start initializations), clearing cache metadata so subsequent calls
- * start cleanly. Safe to call repeatedly or concurrently; teardown errors are
- * logged rather than thrown.
+ * cold-start initializations). Startup privacy baselines are retained so any
+ * caller running during or after shutdown still inherits them rather than
+ * creating an unprotected client. Safe to call repeatedly or concurrently;
+ * teardown errors are logged rather than thrown.
  */
 export async function shutdownCachedPostHogClients<TClient extends ShutdownablePostHogClient>(
     cache: Map<string, Promise<TClient> | TClient>,
@@ -423,19 +448,31 @@ export async function shutdownCachedPostHogClients<TClient extends ShutdownableP
 ): Promise<void> {
     const meta = getCacheMeta(cache)
     const inFlightShutdowns = (meta.inFlightShutdowns ??= new Set<Promise<void>>())
+    const retainedBaselines = (meta.retainedBaselines ??= new Map<string, PrivacyProfile>())
     const priorShutdowns = Array.from(inFlightShutdowns)
     const entries = Array.from(cache.entries())
+    const retainedSnapshots = new Map<
+        Promise<TClient> | TClient,
+        { baseKey: string; profile: PrivacyProfile; previous: PrivacyProfile | undefined }
+    >()
 
     for (const [key, entry] of entries) {
         if (cache.get(key) === entry) {
+            const { baseKey } = parseCacheKey(key)
+            if (meta.baselineKeys.get(baseKey) === key) {
+                const profile = meta.privacyProfiles.get(key)
+                if (profile) {
+                    const previous = retainedBaselines.get(baseKey)
+                    const merged = mergePrivacyProfiles(previous, profile)!
+                    retainedBaselines.set(baseKey, merged)
+                    retainedSnapshots.set(entry, { baseKey, profile: merged, previous })
+                }
+                meta.baselineKeys.delete(baseKey)
+            }
             cache.delete(key)
             meta.initialOptions.delete(key)
             meta.privacyProfiles.delete(key)
             meta.warnedSignatures.delete(key)
-            const { baseKey } = parseCacheKey(key)
-            if (meta.baselineKeys.get(baseKey) === key) {
-                meta.baselineKeys.delete(baseKey)
-            }
         }
     }
 
@@ -446,7 +483,16 @@ export async function shutdownCachedPostHogClients<TClient extends ShutdownableP
                 try {
                     client = await entry
                 } catch {
-                    // Initialization failed and was already surfaced to the caller that started it.
+                    // Initialization failed and was already surfaced to the caller that started it;
+                    // roll back any retained baseline captured from this rejected entry.
+                    const snapshot = retainedSnapshots.get(entry)
+                    if (snapshot && retainedBaselines.get(snapshot.baseKey) === snapshot.profile) {
+                        if (snapshot.previous) {
+                            retainedBaselines.set(snapshot.baseKey, snapshot.previous)
+                        } else {
+                            retainedBaselines.delete(snapshot.baseKey)
+                        }
+                    }
                     return
                 }
 
@@ -472,4 +518,16 @@ export async function shutdownCachedPostHogClients<TClient extends ShutdownableP
     if (priorShutdowns.length > 0) {
         await Promise.all(priorShutdowns)
     }
+}
+
+/**
+ * Internal test helper: shuts down cached clients and clears retained privacy
+ * baselines so subsequent tests start from a blank slate.
+ */
+export async function resetCachedPostHogClients<TClient extends ShutdownablePostHogClient>(
+    cache: Map<string, Promise<TClient> | TClient>,
+    shutdownTimeoutMs?: number
+): Promise<void> {
+    await shutdownCachedPostHogClients(cache, shutdownTimeoutMs)
+    getCacheMeta(cache).retainedBaselines?.clear()
 }
