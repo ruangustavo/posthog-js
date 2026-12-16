@@ -624,5 +624,143 @@ describe('clientCache.node cache sharing', () => {
                 })
             )
         })
+
+        it('enforces traces.beforeSpanSend fail-closed lookup, reuse, and baseline inheritance', async () => {
+            const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+            const startupSpanScrub = vi.fn((span) => span)
+            const otherSpanScrub = vi.fn((span) => span)
+
+            try {
+                const { getOrCreateNodeClient } = await import('../src/server/clientCache.node')
+
+                // 1. Bare startup client must not be reused when downstream requires traces.beforeSpanSend.
+                const bareFirst = await getOrCreateNodeClient('phc_span_fail_closed', {
+                    host: 'https://span-fail-closed.test.com',
+                })
+                const scrubbedClient = await getOrCreateNodeClient('phc_span_fail_closed', {
+                    host: 'https://span-fail-closed.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: startupSpanScrub },
+                })
+                expect(scrubbedClient).not.toBe(bareFirst)
+                expect(mockPostHogConstructor).toHaveBeenCalledTimes(2)
+                expect(warnSpy).not.toHaveBeenCalled()
+
+                // Empty or falsy-only beforeSpanSend arrays do not require the span-scrubber flag.
+                const emptyHooksClient = await getOrCreateNodeClient('phc_span_fail_closed', {
+                    host: 'https://span-fail-closed.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: [] },
+                })
+                const falsyHooksClient = await getOrCreateNodeClient('phc_span_fail_closed', {
+                    host: 'https://span-fail-closed.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: [false as unknown as typeof startupSpanScrub] },
+                })
+                expect(emptyHooksClient).toBe(bareFirst)
+                expect(falsyHooksClient).toBe(bareFirst)
+                expect(mockPostHogConstructor).toHaveBeenCalledTimes(2)
+                warnSpy.mockClear()
+
+                // 2. Startup client with traces.beforeSpanSend is reused by bare callers without warning,
+                // and by downgrade / differing-hook callers with a warning.
+                const bootScrubbed = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                    traces: { serviceName: 'boot-app', beforeSpanSend: startupSpanScrub },
+                })
+                const bareReused = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                })
+                expect(bareReused).toBe(bootScrubbed)
+                expect(warnSpy).not.toHaveBeenCalled()
+
+                const downgradeAttempt = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                    traces: { serviceName: 'boot-app' },
+                })
+                expect(downgradeAttempt).toBe(bootScrubbed)
+                expect(warnSpy).toHaveBeenCalledTimes(1)
+                expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('traces')
+
+                const otherHookAttempt = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                    traces: { serviceName: 'boot-app', beforeSpanSend: [otherSpanScrub] },
+                })
+                expect(otherHookAttempt).toBe(bootScrubbed)
+                expect(mockPostHogConstructor).toHaveBeenCalledTimes(3)
+
+                // 3. Derived client with privacyMode + traces inherits startup beforeSpanSend;
+                // derived client with privacyMode alone does NOT invent a traces config.
+                const derivedWithoutTraces = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                    privacyMode: true,
+                })
+                expect(derivedWithoutTraces).not.toBe(bootScrubbed)
+                expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                    'phc_span_boot',
+                    expect.not.objectContaining({ traces: expect.anything() })
+                )
+
+                const derivedWithTraces = await getOrCreateNodeClient('phc_span_boot', {
+                    host: 'https://span-boot.test.com',
+                    privacyMode: true,
+                    traces: { serviceName: 'boot-app', beforeSpanSend: otherSpanScrub },
+                })
+                expect(derivedWithTraces).not.toBe(bootScrubbed)
+                expect(derivedWithTraces).not.toBe(derivedWithoutTraces)
+                expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                    'phc_span_boot',
+                    expect.objectContaining({
+                        privacyMode: true,
+                        traces: expect.objectContaining({
+                            serviceName: 'boot-app',
+                            beforeSpanSend: [startupSpanScrub, otherSpanScrub],
+                        }),
+                    })
+                )
+
+                // Derived client adding privacyMode + traces without beforeSpanSend still inherits startupSpanScrub.
+                const derivedTracesNoScrub = await getOrCreateNodeClient('phc_span_inherit_only', {
+                    host: 'https://span-inherit-only.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: startupSpanScrub },
+                })
+                const derivedStrict = await getOrCreateNodeClient('phc_span_inherit_only', {
+                    host: 'https://span-inherit-only.test.com',
+                    privacyMode: true,
+                    traces: { serviceName: 'app' },
+                })
+                expect(derivedStrict).not.toBe(derivedTracesNoScrub)
+                expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                    'phc_span_inherit_only',
+                    expect.objectContaining({
+                        privacyMode: true,
+                        traces: expect.objectContaining({
+                            serviceName: 'app',
+                            beforeSpanSend: [startupSpanScrub],
+                        }),
+                    })
+                )
+
+                // Plain-JS truthy non-object traces value on a derived client still inherits startup beforeSpanSend.
+                const derivedTruthyTraces = await getOrCreateNodeClient('phc_span_truthy_js', {
+                    host: 'https://span-truthy-js.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: startupSpanScrub },
+                })
+                const derivedWithBoolTraces = await getOrCreateNodeClient('phc_span_truthy_js', {
+                    host: 'https://span-truthy-js.test.com',
+                    privacyMode: true,
+                    traces: true as unknown as { serviceName?: string },
+                })
+                expect(derivedWithBoolTraces).not.toBe(derivedTruthyTraces)
+                expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                    'phc_span_truthy_js',
+                    expect.objectContaining({
+                        privacyMode: true,
+                        traces: expect.objectContaining({
+                            beforeSpanSend: [startupSpanScrub],
+                        }),
+                    })
+                )
+            } finally {
+                warnSpy.mockRestore()
+            }
+        })
     })
 })

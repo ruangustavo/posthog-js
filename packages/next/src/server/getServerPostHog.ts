@@ -26,8 +26,8 @@ export interface ServerPostHogOptions extends ProjectTokenOptions {
      * In the Node.js runtime, when `registerPostHog` / `createRegister` in
      * `instrumentation.ts` has already initialized the shared client, omit
      * shared options here so this caller reuses that client and inherits its
-     * privacy protections (`beforeSend`, `privacyMode`, `disabled`,
-     * `defaultOptIn: false`). In the Edge runtime (`register` is a no-op),
+     * privacy protections (`beforeSend`, `traces.beforeSpanSend`, `privacyMode`,
+     * `disabled`, `defaultOptIn: false`). In the Edge runtime (`register` is a no-op),
      * pass consistent `serverOptions` across Edge handlers.
      */
     serverOptions?: Partial<PostHogOptions>

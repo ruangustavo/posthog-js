@@ -20,7 +20,7 @@ export type { PostHogServerConfig } from './shared/config.js'
  * **Identity & consent:** Because this helper runs outside request scope,
  * per-request cookies, consent checks, and `getDistinctId` do not apply. Pass
  * `distinctId` explicitly (or omit it for personless events). Client-level
- * privacy options (`beforeSend`, `privacyMode`, `disabled`, `defaultOptIn: false`)
+ * privacy options (`beforeSend`, `traces.beforeSpanSend`, `privacyMode`, `disabled`, `defaultOptIn: false`)
  * are still enforced via the shared privacy-aware client cache.
  *
  * **Flushing vs. shutdown:** The returned client blocks singleton-mutating methods

@@ -2,11 +2,16 @@ import { isArray, isFunction, isNull, isObject, isString, isUndefined } from '@p
 
 type WaitUntil = (promise: Promise<unknown>) => void
 
+type CacheableTracesOptions = {
+    beforeSpanSend?: unknown
+}
+
 type CacheablePostHogOptions = {
     host?: string
     waitUntil?: WaitUntil
     beforeSend?: unknown
     before_send?: unknown
+    traces?: CacheableTracesOptions
     privacyMode?: boolean
     disabled?: boolean
     defaultOptIn?: boolean
@@ -21,6 +26,7 @@ type PostHogConstructor<TClient, TOptions extends CacheablePostHogOptions> = new
 
 type PrivacyProfile = {
     beforeSend: unknown[]
+    beforeSpanSend: unknown[]
     privacyMode: boolean
     disabled: boolean
     defaultOptOut: boolean
@@ -76,11 +82,28 @@ function hasBeforeSend(value: unknown): boolean {
     return isFunction(value) || (isArray(value) && value.length > 0)
 }
 
+function extractBeforeSpanSendHooks(traces: unknown): unknown[] {
+    if (!isObject(traces)) {
+        return []
+    }
+    const beforeSpanSend = (traces as CacheableTracesOptions).beforeSpanSend
+    if (isFunction(beforeSpanSend)) {
+        return [beforeSpanSend]
+    }
+    if (isArray(beforeSpanSend)) {
+        return beforeSpanSend.filter(isFunction)
+    }
+    return []
+}
+
 function computePrivacyFlags(options?: CacheablePostHogOptions): string {
     let flags = ''
     const beforeSend = options?.beforeSend ?? options?.before_send
     if (hasBeforeSend(beforeSend)) {
         flags += 'b'
+    }
+    if (extractBeforeSpanSendHooks(options?.traces).length > 0) {
+        flags += 's'
     }
     if (options?.privacyMode === true) {
         flags += 'p'
@@ -124,6 +147,7 @@ function toPrivacyProfile(options?: CacheablePostHogOptions): PrivacyProfile {
     const beforeSend = options?.beforeSend ?? options?.before_send
     return {
         beforeSend: hasBeforeSend(beforeSend) ? (isArray(beforeSend) ? [...beforeSend] : [beforeSend]) : [],
+        beforeSpanSend: extractBeforeSpanSendHooks(options?.traces),
         privacyMode: options?.privacyMode === true,
         disabled: options?.disabled === true,
         defaultOptOut: options?.defaultOptIn === false,
@@ -171,7 +195,11 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
         return options
     }
     const requested = toPrivacyProfile(options)
+    const hasRequestedTraces = Boolean(options?.traces)
     const inheritedBeforeSend = baseline.beforeSend.filter((hook) => !requested.beforeSend.includes(hook))
+    const inheritedBeforeSpanSend = hasRequestedTraces
+        ? baseline.beforeSpanSend.filter((hook) => !requested.beforeSpanSend.includes(hook))
+        : []
     const inheritPrivacyMode = baseline.privacyMode && !requested.privacyMode
     const inheritDisabled = baseline.disabled && !requested.disabled
     const inheritDefaultOptOut = baseline.defaultOptOut && !requested.defaultOptOut
@@ -179,6 +207,7 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     const inheritFetch = !isUndefined(baseline.fetch) && isUndefined(requested.fetch)
     if (
         inheritedBeforeSend.length === 0 &&
+        inheritedBeforeSpanSend.length === 0 &&
         !inheritPrivacyMode &&
         !inheritDisabled &&
         !inheritDefaultOptOut &&
@@ -189,10 +218,19 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     }
     const { before_send: _beforeSendAlias, ...rest } = options ?? {}
     const beforeSend = [...inheritedBeforeSend, ...requested.beforeSend]
+    const beforeSpanSend = [...inheritedBeforeSpanSend, ...requested.beforeSpanSend]
     // oxlint-disable-next-line typescript/consistent-type-assertions
     return {
         ...rest,
         ...(beforeSend.length > 0 ? { beforeSend } : {}),
+        ...(inheritedBeforeSpanSend.length > 0
+            ? {
+                  traces: {
+                      ...(isObject(options?.traces) ? (options.traces as CacheableTracesOptions) : {}),
+                      beforeSpanSend,
+                  },
+              }
+            : {}),
         ...(inheritPrivacyMode || requested.privacyMode ? { privacyMode: true } : {}),
         ...(inheritDisabled || requested.disabled ? { disabled: true } : {}),
         ...(inheritDefaultOptOut || requested.defaultOptOut ? { defaultOptIn: false } : {}),
@@ -349,15 +387,16 @@ const autoDetectedWaitUntil: Promise<WaitUntil | undefined> = import(/* webpackI
  * Returns a cached PostHog client, creating one if needed.
  *
  * Clients are cached by project key + host with one-way privacy-aware lookup over
- * `beforeSend`, `privacyMode`, `disabled`, and `defaultOptIn: false`:
+ * `beforeSend`, `traces.beforeSpanSend`, `privacyMode`, `disabled`, and `defaultOptIn: false`:
  * - Exact privacy-profile hits reuse the cached client.
  * - Callers with a subset of privacy flags reuse an already-cached stricter client
  *   for the same project key + host so startup configuration (e.g. `createRegister`
- *   with `beforeSend`, `privacyMode`, or `defaultOptIn: false`) is shared and inherited everywhere.
+ *   with `beforeSend`, `traces.beforeSpanSend`, `privacyMode`, or `defaultOptIn: false`) is shared and inherited everywhere.
  * - Callers requiring privacy flags not present on any cached client fail closed
  *   and receive a new client with those protections enforced, plus the `beforeSend`,
- *   `privacyMode`, `disabled`, `defaultOptIn: false`, `enableLocalEvaluation: false`,
- *   and custom `fetch` protections of the first client for that key.
+ *   `traces.beforeSpanSend` (when `traces` is requested), `privacyMode`, `disabled`,
+ *   `defaultOptIn: false`, `enableLocalEvaluation: false`, and custom `fetch`
+ *   protections of the first client for that key.
  *
  * When an existing client is reused, subsequent calls with different non-key options
  * (e.g. `flushAt`, `flushInterval`, `secretKey`, or a different `beforeSend` function)

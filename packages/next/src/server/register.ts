@@ -27,9 +27,9 @@ export type { NextRegister, RegisterOptions } from './register.types.js'
  * `createOnRequestError`, `createPostHogSpanContext`) so they share one client and
  * inherit those settings.
  * Downstream callers that specify stricter privacy options (`beforeSend`,
- * `privacyMode`, `disabled`, or `defaultOptIn: false`) not present on the
- * startup client fail closed into a separate client so those protections are
- * never silently bypassed.
+ * `traces.beforeSpanSend`, `privacyMode`, `disabled`, or `defaultOptIn: false`)
+ * not present on the startup client fail closed into a separate client so those
+ * protections are never silently bypassed.
  *
  * Process-level exception autocapture (`uncaughtException` / `unhandledRejection`)
  * runs outside request and cookie scope and does not apply per-request consent
