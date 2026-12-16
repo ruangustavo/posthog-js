@@ -6,12 +6,18 @@ type CacheableTracesOptions = {
     beforeSpanSend?: unknown
 }
 
+type CacheableSignalFilterOptions = {
+    beforeSend?: unknown
+}
+
 type CacheablePostHogOptions = {
     host?: string
     waitUntil?: WaitUntil
     beforeSend?: unknown
     before_send?: unknown
     traces?: CacheableTracesOptions
+    logs?: CacheableSignalFilterOptions
+    metrics?: CacheableSignalFilterOptions
     privacyMode?: boolean
     disabled?: boolean
     defaultOptIn?: boolean
@@ -27,6 +33,8 @@ type PostHogConstructor<TClient, TOptions extends CacheablePostHogOptions> = new
 type PrivacyProfile = {
     beforeSend: unknown[]
     beforeSpanSend: unknown[]
+    logsBeforeSend: unknown[]
+    metricsBeforeSend: unknown[]
     privacyMode: boolean
     disabled: boolean
     defaultOptOut: boolean
@@ -82,18 +90,28 @@ function hasBeforeSend(value: unknown): boolean {
     return isFunction(value) || (isArray(value) && value.length > 0)
 }
 
+function extractHookFunctions(value: unknown): unknown[] {
+    if (isFunction(value)) {
+        return [value]
+    }
+    if (isArray(value)) {
+        return value.filter(isFunction)
+    }
+    return []
+}
+
 function extractBeforeSpanSendHooks(traces: unknown): unknown[] {
     if (!isObject(traces)) {
         return []
     }
-    const beforeSpanSend = (traces as CacheableTracesOptions).beforeSpanSend
-    if (isFunction(beforeSpanSend)) {
-        return [beforeSpanSend]
+    return extractHookFunctions((traces as CacheableTracesOptions).beforeSpanSend)
+}
+
+function extractSignalBeforeSendHooks(signal: unknown): unknown[] {
+    if (!isObject(signal)) {
+        return []
     }
-    if (isArray(beforeSpanSend)) {
-        return beforeSpanSend.filter(isFunction)
-    }
-    return []
+    return extractHookFunctions((signal as CacheableSignalFilterOptions).beforeSend)
 }
 
 function computePrivacyFlags(options?: CacheablePostHogOptions): string {
@@ -104,6 +122,12 @@ function computePrivacyFlags(options?: CacheablePostHogOptions): string {
     }
     if (extractBeforeSpanSendHooks(options?.traces).length > 0) {
         flags += 's'
+    }
+    if (extractSignalBeforeSendHooks(options?.logs).length > 0) {
+        flags += 'l'
+    }
+    if (extractSignalBeforeSendHooks(options?.metrics).length > 0) {
+        flags += 'm'
     }
     if (options?.privacyMode === true) {
         flags += 'p'
@@ -148,12 +172,18 @@ function toPrivacyProfile(options?: CacheablePostHogOptions): PrivacyProfile {
     return {
         beforeSend: hasBeforeSend(beforeSend) ? (isArray(beforeSend) ? [...beforeSend] : [beforeSend]) : [],
         beforeSpanSend: extractBeforeSpanSendHooks(options?.traces),
+        logsBeforeSend: extractSignalBeforeSendHooks(options?.logs),
+        metricsBeforeSend: extractSignalBeforeSendHooks(options?.metrics),
         privacyMode: options?.privacyMode === true,
         disabled: options?.disabled === true,
         defaultOptOut: options?.defaultOptIn === false,
         disableLocalEvaluation: options?.enableLocalEvaluation === false,
         fetch: isFunction(options?.fetch) ? options.fetch : undefined,
     }
+}
+
+function mergeHookChains(base: unknown[], next: unknown[]): unknown[] {
+    return [...base, ...next.filter((hook) => !base.includes(hook))]
 }
 
 function mergePrivacyProfiles(
@@ -166,9 +196,11 @@ function mergePrivacyProfiles(
     if (!next) {
         return base
     }
-    const mergedBeforeSend = [...base.beforeSend, ...next.beforeSend.filter((hook) => !base.beforeSend.includes(hook))]
     return {
-        beforeSend: mergedBeforeSend,
+        beforeSend: mergeHookChains(base.beforeSend, next.beforeSend),
+        beforeSpanSend: mergeHookChains(base.beforeSpanSend, next.beforeSpanSend),
+        logsBeforeSend: mergeHookChains(base.logsBeforeSend, next.logsBeforeSend),
+        metricsBeforeSend: mergeHookChains(base.metricsBeforeSend, next.metricsBeforeSend),
         privacyMode: base.privacyMode || next.privacyMode,
         disabled: base.disabled || next.disabled,
         defaultOptOut: base.defaultOptOut || next.defaultOptOut,
@@ -200,6 +232,10 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     const inheritedBeforeSpanSend = hasRequestedTraces
         ? baseline.beforeSpanSend.filter((hook) => !requested.beforeSpanSend.includes(hook))
         : []
+    const inheritedLogsBeforeSend = baseline.logsBeforeSend.filter((hook) => !requested.logsBeforeSend.includes(hook))
+    const inheritedMetricsBeforeSend = baseline.metricsBeforeSend.filter(
+        (hook) => !requested.metricsBeforeSend.includes(hook)
+    )
     const inheritPrivacyMode = baseline.privacyMode && !requested.privacyMode
     const inheritDisabled = baseline.disabled && !requested.disabled
     const inheritDefaultOptOut = baseline.defaultOptOut && !requested.defaultOptOut
@@ -208,6 +244,8 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     if (
         inheritedBeforeSend.length === 0 &&
         inheritedBeforeSpanSend.length === 0 &&
+        inheritedLogsBeforeSend.length === 0 &&
+        inheritedMetricsBeforeSend.length === 0 &&
         !inheritPrivacyMode &&
         !inheritDisabled &&
         !inheritDefaultOptOut &&
@@ -219,6 +257,8 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
     const { before_send: _beforeSendAlias, ...rest } = options ?? {}
     const beforeSend = [...inheritedBeforeSend, ...requested.beforeSend]
     const beforeSpanSend = [...inheritedBeforeSpanSend, ...requested.beforeSpanSend]
+    const logsBeforeSend = [...inheritedLogsBeforeSend, ...requested.logsBeforeSend]
+    const metricsBeforeSend = [...inheritedMetricsBeforeSend, ...requested.metricsBeforeSend]
     // oxlint-disable-next-line typescript/consistent-type-assertions
     return {
         ...rest,
@@ -228,6 +268,22 @@ function inheritBaselineProtections<TOptions extends CacheablePostHogOptions>(
                   traces: {
                       ...(isObject(options?.traces) ? (options.traces as CacheableTracesOptions) : {}),
                       beforeSpanSend,
+                  },
+              }
+            : {}),
+        ...(inheritedLogsBeforeSend.length > 0
+            ? {
+                  logs: {
+                      ...(isObject(options?.logs) ? (options.logs as CacheableSignalFilterOptions) : {}),
+                      beforeSend: logsBeforeSend,
+                  },
+              }
+            : {}),
+        ...(inheritedMetricsBeforeSend.length > 0
+            ? {
+                  metrics: {
+                      ...(isObject(options?.metrics) ? (options.metrics as CacheableSignalFilterOptions) : {}),
+                      beforeSend: metricsBeforeSend,
                   },
               }
             : {}),
@@ -387,16 +443,19 @@ const autoDetectedWaitUntil: Promise<WaitUntil | undefined> = import(/* webpackI
  * Returns a cached PostHog client, creating one if needed.
  *
  * Clients are cached by project key + host with one-way privacy-aware lookup over
- * `beforeSend`, `traces.beforeSpanSend`, `privacyMode`, `disabled`, and `defaultOptIn: false`:
+ * `beforeSend`, `traces.beforeSpanSend`, `logs.beforeSend`, `metrics.beforeSend`,
+ * `privacyMode`, `disabled`, and `defaultOptIn: false`:
  * - Exact privacy-profile hits reuse the cached client.
  * - Callers with a subset of privacy flags reuse an already-cached stricter client
  *   for the same project key + host so startup configuration (e.g. `createRegister`
- *   with `beforeSend`, `traces.beforeSpanSend`, `privacyMode`, or `defaultOptIn: false`) is shared and inherited everywhere.
+ *   with `beforeSend`, `traces.beforeSpanSend`, `logs.beforeSend`, `metrics.beforeSend`,
+ *   `privacyMode`, or `defaultOptIn: false`) is shared and inherited everywhere.
  * - Callers requiring privacy flags not present on any cached client fail closed
  *   and receive a new client with those protections enforced, plus the `beforeSend`,
- *   `traces.beforeSpanSend` (when `traces` is requested), `privacyMode`, `disabled`,
- *   `defaultOptIn: false`, `enableLocalEvaluation: false`, and custom `fetch`
- *   protections of the first client for that key.
+ *   `traces.beforeSpanSend` (when `traces` is requested), `logs.beforeSend`,
+ *   `metrics.beforeSend`, `privacyMode`, `disabled`, `defaultOptIn: false`,
+ *   `enableLocalEvaluation: false`, and custom `fetch` protections of the first client
+ *   for that key.
  *
  * When an existing client is reused, subsequent calls with different non-key options
  * (e.g. `flushAt`, `flushInterval`, `secretKey`, or a different `beforeSend` function)

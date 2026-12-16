@@ -762,5 +762,106 @@ describe('clientCache.node cache sharing', () => {
                 warnSpy.mockRestore()
             }
         })
+
+        it('enforces logs.beforeSend and metrics.beforeSend fail-closed lookup and carries them into derived clients', async () => {
+            const { getOrCreateNodeClient } = await import('../src/server/clientCache.node')
+            const startupLogRedactor = vi.fn((record) => record)
+            const startupMetricRedactor = vi.fn((metric) => metric)
+            const spanScrubber = vi.fn((span) => span)
+            const extraLogRedactor = vi.fn((record) => record)
+
+            // 1. Bare startup client must not be reused when downstream requires logs/metrics beforeSend.
+            const bare = await getOrCreateNodeClient('phc_signal_fail_closed', {
+                host: 'https://signal-fail-closed.test.com',
+            })
+            const withLogFilter = await getOrCreateNodeClient('phc_signal_fail_closed', {
+                host: 'https://signal-fail-closed.test.com',
+                logs: { beforeSend: startupLogRedactor },
+            })
+            const withMetricFilter = await getOrCreateNodeClient('phc_signal_fail_closed', {
+                host: 'https://signal-fail-closed.test.com',
+                metrics: { beforeSend: startupMetricRedactor },
+            })
+            expect(withLogFilter).not.toBe(bare)
+            expect(withMetricFilter).not.toBe(bare)
+            expect(withMetricFilter).not.toBe(withLogFilter)
+
+            // 2. Startup client with logs.beforeSend + metrics.beforeSend carries both into a derived
+            // client that only adds traces.beforeSpanSend (even when logs/metrics are omitted).
+            const startupProtected = await getOrCreateNodeClient('phc_signal_inherit', {
+                host: 'https://signal-inherit.test.com',
+                logs: { beforeSend: startupLogRedactor },
+                metrics: { beforeSend: startupMetricRedactor },
+            })
+            const derivedWithSpanOnly = await getOrCreateNodeClient('phc_signal_inherit', {
+                host: 'https://signal-inherit.test.com',
+                traces: { serviceName: 'api', beforeSpanSend: spanScrubber },
+            })
+            expect(derivedWithSpanOnly).not.toBe(startupProtected)
+            expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                'phc_signal_inherit',
+                expect.objectContaining({
+                    traces: expect.objectContaining({ beforeSpanSend: spanScrubber }),
+                    logs: expect.objectContaining({ beforeSend: [startupLogRedactor] }),
+                    metrics: expect.objectContaining({ beforeSend: [startupMetricRedactor] }),
+                })
+            )
+
+            // 3. Derived client adding its own log filter composes startup + caller log filters.
+            const derivedWithExtraLog = await getOrCreateNodeClient('phc_signal_inherit', {
+                host: 'https://signal-inherit.test.com',
+                privacyMode: true,
+                logs: { beforeSend: extraLogRedactor },
+            })
+            expect(derivedWithExtraLog).not.toBe(startupProtected)
+            expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                'phc_signal_inherit',
+                expect.objectContaining({
+                    privacyMode: true,
+                    logs: expect.objectContaining({ beforeSend: [startupLogRedactor, extraLogRedactor] }),
+                    metrics: expect.objectContaining({ beforeSend: [startupMetricRedactor] }),
+                })
+            )
+        })
+
+        it('retains startup traces.beforeSpanSend across shutdown even when a bare caller runs first', async () => {
+            const { getOrCreateNodeClient, shutdownNodeClients, resetNodeClientCache } =
+                await import('../src/server/clientCache.node')
+            const startupSpanScrub = vi.fn((span) => span)
+
+            try {
+                await getOrCreateNodeClient('phc_span_shutdown', {
+                    host: 'https://span-shutdown.test.com',
+                    traces: { serviceName: 'app', beforeSpanSend: startupSpanScrub },
+                })
+
+                await shutdownNodeClients()
+
+                // A bare caller after shutdown does not request traces, but must not mask or erase
+                // the retained startup span redactor for subsequent traces callers.
+                await getOrCreateNodeClient('phc_span_shutdown', {
+                    host: 'https://span-shutdown.test.com',
+                })
+
+                await getOrCreateNodeClient('phc_span_shutdown', {
+                    host: 'https://span-shutdown.test.com',
+                    privacyMode: true,
+                    traces: { serviceName: 'app' },
+                })
+
+                expect(mockPostHogConstructor).toHaveBeenLastCalledWith(
+                    'phc_span_shutdown',
+                    expect.objectContaining({
+                        privacyMode: true,
+                        traces: expect.objectContaining({
+                            serviceName: 'app',
+                            beforeSpanSend: [startupSpanScrub],
+                        }),
+                    })
+                )
+            } finally {
+                await resetNodeClientCache()
+            }
+        })
     })
 })
